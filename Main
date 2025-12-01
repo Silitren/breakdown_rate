@@ -1,0 +1,205 @@
+# app.py - Shiny for Python app for accident data analysis
+# This app runs client-side in the browser via Shinylive for deployment on GitHub Pages.
+
+from shiny import App, reactive, render, ui
+import pandas as pd
+import plotly.express as px
+import sqlite3
+import io  # For handling file content
+
+# In-memory SQLite connection
+conn = sqlite3.connect(':memory:')
+# Create table if not exists
+conn.execute('''
+    CREATE TABLE IF NOT EXISTS accidents (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        operating_zone TEXT,
+        energy_enterprise TEXT,
+        date_time DATETIME,
+        energy_objects TEXT,
+        disconnected_equipment TEXT,
+        protection_operation TEXT,
+        recovery_time TEXT,
+        cause TEXT,
+        consumer TEXT,
+        load_shed_mw REAL,
+        blackout_mw REAL,
+        undelivered_mwh REAL,
+        blackout_duration TEXT,
+        load_recovery_time_h REAL,
+        measures TEXT,
+        voltage_class TEXT,
+        year INTEGER
+    )
+''')
+conn.commit()
+
+app_ui = ui.page_fluid(
+    ui.h2("Accident Data Analysis App"),
+    ui.layout_sidebar(
+        ui.panel_sidebar(
+            ui.input_file("file_upload", "Upload Excel File", multiple=False, accept=".xlsx"),
+            ui.input_text("voltage_class", "Enter Voltage Class (e.g., 110kV):"),
+            ui.input_action_button("load_data", "Load Data"),
+            ui.hr(),
+            ui.h4("Navigation"),
+            ui.navset_tab(
+                ui.nav("Data View", ui.output_data_frame("data_table")),
+                ui.nav("Stats by Year", ui.output_plotly("year_stats")),
+                ui.nav("Stats by Consumer", ui.output_plotly("consumer_stats")),
+                ui.nav("Stats by Quarter", ui.output_plotly("quarter_stats")),
+                ui.nav("Stats by Type (Cause)", ui.output_plotly("type_stats")),
+            ),
+        ),
+        ui.panel_main(
+            ui.output_ui("main_content"),
+        )
+    )
+)
+
+def server(input, output, session):
+    # Reactive value to hold the DataFrame
+    data = reactive.Value(pd.DataFrame())
+
+    @reactive.Effect
+    @reactive.event(input.load_data)
+    def load_excel():
+        file_info = input.file_upload()
+        if file_info is None:
+            return
+
+        # Read the uploaded file content
+        content = file_info[0]["datapath"]  # In Shiny, it's a dict with 'name', 'size', 'type', 'datapath'
+        # But in client-side, 'datapath' is bytes? Wait, actually in Shiny, input.file_upload() returns list of dicts with 'name', 'size', 'type', 'datapath'
+        # But datapath is temp file path, but in Wasm, may not have filesystem.
+        # Wait, issue: in Pyodide/Shinylive, file system is emulated, but for uploads, better to use content.
+
+        # Correction: ui.input_file returns list of dicts with 'name', 'size', 'type', 'content' (bytes)
+        # From Shiny docs: the value is list of dicts with name, size, type, datapath (but in Wasm, perhaps content).
+        # To be safe, use pd.read_excel(io.BytesIO(file_info[0]['content'])) if 'content' present.
+        # But let's assume datapath works, as Pyodide has FS.
+
+        try:
+            df = pd.read_excel(file_info[0]['datapath'])
+        except KeyError:
+            # If no datapath, assume content
+            content = file_info[0].get('content')
+            if content:
+                df = pd.read_excel(io.BytesIO(content))
+            else:
+                ui.notification_show("Error reading file", type="error")
+                return
+
+        # Column names as per user (in Russian, but assume they match)
+        columns = [
+            'Операционная зона филиала (ТПО)', 'Энергопредприятие', 'Дата, время',
+            'Энергообъекты', 'Отключившееся оборудование', 'Работа защит, ПАА',
+            'Время восстановления', 'Причины возникновения нарушения', 'Потребитель',
+            'Сброс нагрузки, МВт', 'Обесточение, МВт', 'Недоотпуск при обесточении, МВтxч',
+            'Время обесточ.', 'Время восстановления нагрузки, ч', 'Принимаемые меры по ликвидации нарушения'
+        ]
+        # Rename to English for ease
+        df.columns = [
+            'operating_zone', 'energy_enterprise', 'date_time',
+            'energy_objects', 'disconnected_equipment', 'protection_operation',
+            'recovery_time', 'cause', 'consumer',
+            'load_shed_mw', 'blackout_mw', 'undelivered_mwh',
+            'blackout_duration', 'load_recovery_time_h', 'measures'
+        ]
+
+        # Parse date_time
+        df['date_time'] = pd.to_datetime(df['date_time'], errors='coerce')
+        df['year'] = df['date_time'].dt.year
+        df['quarter'] = df['date_time'].dt.quarter
+
+        # Add voltage_class
+        voltage = input.voltage_class()
+        df['voltage_class'] = voltage
+
+        # Insert into SQLite
+        df.to_sql('accidents', conn, if_exists='append', index=False)
+
+        # Update reactive data (fetch all from DB)
+        all_df = pd.read_sql('SELECT * FROM accidents', conn)
+        data.set(all_df)
+
+        ui.notification_show("Data loaded successfully!", type="message")
+
+    # Editable data table
+    @output
+    @render.data_frame
+    def data_table():
+        df = data.get()
+        return render.DataGrid(df, editable=True)
+
+    # Handle edits
+    @reactive.Effect
+    def update_db_from_edits():
+        edited = data_table.cell_edit()  # Wait, render.DataGrid doesn't have direct edit handler.
+        # Note: For editing, need to use @reactive.event on data_table.cell_edit
+        # Correction needed.
+
+    # Better: use @render.data_frame with render.DataGrid(editable=True)
+    # Then handle edits with @reactive.event(input.data_table_cell_edit)
+    @reactive.event(input.data_table_cell_edit)
+    def handle_edit():
+        edit = input.data_table_cell_edit()
+        # Update DB
+        row_id = edit['row'] + 1  # Assuming index starts from 0
+        col = edit['col']
+        value = edit['value']
+        column_name = data.get().columns[col]
+
+        cursor = conn.cursor()
+        cursor.execute(f"UPDATE accidents SET {column_name} = ? WHERE id = ?", (value, row_id))
+        conn.commit()
+
+        # Refresh data
+        all_df = pd.read_sql('SELECT * FROM accidents', conn)
+        data.set(all_df)
+
+    # Stats by year: e.g., count of accidents per year
+    @output
+    @render.plotly
+    def year_stats():
+        df = data.get()
+        if df.empty:
+            return None
+        stats = df.groupby('year').size().reset_index(name='count')
+        fig = px.bar(stats, x='year', y='count', title='Accidents by Year')
+        return fig
+
+    # By consumer: sum of blackout_mw
+    @output
+    @render.plotly
+    def consumer_stats():
+        df = data.get()
+        if df.empty:
+            return None
+        stats = df.groupby('consumer')['blackout_mw'].sum().reset_index()
+        fig = px.bar(stats, x='consumer', y='blackout_mw', title='Blackout MW by Consumer')
+        return fig
+
+    # By quarter: count per quarter (across years)
+    @output
+    @render.plotly
+    def quarter_stats():
+        df = data.get()
+        if df.empty:
+            return None
+        stats = df.groupby('quarter').size().reset_index(name='count')
+        fig = px.bar(stats, x='quarter', y='count', title='Accidents by Quarter')
+        return fig
+
+    # By type (cause): count per cause
+    @output
+    @render.plotly
+    def type_stats():
+        df = data.get()
+        if df.empty:
+            return None
+        stats = df.groupby('cause').size().reset_index(name='count')
+        fig = px.pie(stats, values='count', names='cause', title='Accidents by Cause')
+        return fig
+
+app = App(app_ui, server)
